@@ -1,12 +1,36 @@
-import express, { type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
+import { parsePositiveIntEnv, pingRedis } from "./connection.js";
 import { enqueueOrderWorkflow, flowProducer, orderWorkflowQueue } from "./queues.js";
 import type { OrderInput } from "./types.js";
 
 const app = express();
-app.use(express.json());
+app.disable("x-powered-by");
+app.use(express.json({ limit: "100kb" }));
 
-app.get("/health", (_req: Request, res: Response) => {
-  res.json({ ok: true });
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err instanceof SyntaxError && "body" in err) {
+    res.status(400).json({ error: "Invalid JSON payload" });
+    return;
+  }
+  next(err);
+});
+
+orderWorkflowQueue.on("error", (err) => {
+  console.error("[queue:order-workflow] error:", err.message);
+});
+
+flowProducer.on("error", (err) => {
+  console.error("[flow-producer] error:", err.message);
+});
+
+app.get("/health", async (_req: Request, res: Response) => {
+  const redisReady = await pingRedis();
+  if (!redisReady) {
+    res.status(503).json({ ok: false, redis: "disconnected" });
+    return;
+  }
+
+  res.json({ ok: true, redis: "connected" });
 });
 
 function parseOrderInput(body: unknown): { order?: OrderInput; error?: string } {
@@ -101,17 +125,44 @@ app.get("/orders/:jobId", async (req: Request, res: Response) => {
   }
 });
 
-const port = Number(process.env.PORT ?? 3000);
-const server = app.listen(port, () => {
-  console.log(`Express API listening on http://localhost:${port}`);
+const port = parsePositiveIntEnv("PORT", process.env.PORT, 3000, 65535);
+const server = app.listen(port, "0.0.0.0", () => {
+  console.log(`Express API listening on http://0.0.0.0:${port}`);
 });
 
-async function shutdown() {
-  console.log("Shutting down server...");
-  server.close();
-  await Promise.all([flowProducer.close(), orderWorkflowQueue.close()]);
-  process.exit(0);
+let shuttingDown = false;
+
+async function shutdown(signal: string) {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  console.log(`Received ${signal}. Shutting down API server...`);
+
+  const forceExitTimer = setTimeout(() => {
+    console.error("Forced API shutdown after timeout.");
+    process.exit(1);
+  }, 10000);
+  forceExitTimer.unref();
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve();
+      });
+    });
+    await Promise.all([flowProducer.close(), orderWorkflowQueue.close()]);
+    console.log("API server shut down gracefully.");
+    process.exit(0);
+  } catch (err) {
+    console.error("Error during API shutdown:", err);
+    process.exit(1);
+  }
 }
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
