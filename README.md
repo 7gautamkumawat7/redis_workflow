@@ -1,83 +1,89 @@
 # Redis BullMQ Workflow
 
-A simple, production-clean **parent–child workflow** example built with **Redis**, **BullMQ**, **TypeScript**, and **Express**.
+A production-ready, Dockerized **parent–child workflow** example built with **Redis 7**, **BullMQ**, **TypeScript**, and **Express**.
 
-It models an order workflow where two independent child steps run in parallel and a parent job automatically runs once both succeed:
+Two child jobs run in parallel on `order-steps`, and a parent job on `order-workflow` automatically executes once both succeed:
 
 ```mermaid
 flowchart LR
-    API["POST /orders or run-flow.ts"] --> FP["FlowProducer.add()"]
-    FP --> P["finalize-order (order-workflow)<br/>waiting-children"]
-    FP --> C1["validate-payment (order-steps)"]
-    FP --> C2["reserve-inventory (order-steps)"]
-    C1 --> W["stepsWorker (concurrency: 5)"]
-    C2 --> W
-    W -->|"both complete"| PW["workflowWorker"]
-    PW --> DONE["Aggregate results & complete order"]
+    Client["HTTP Client"] --> API["api container (Express :3000)"]
+    API -->|"REDIS_HOST=redis:6379"| Redis[("redis container (Redis 7 + AOF)")]
+    API -->|"FlowProducer.add()"| Redis
+    Redis -->|"order-steps"| W["workers container (BullMQ)"]
+    W -->|"validate-payment + reserve-inventory (parallel)"| Redis
+    Redis -->|"both complete -> finalize-order"| W
+    W -->|"job.getChildrenValues() & result"| Redis
 ```
 
 ## Features
 
-- **Parallel child jobs** (`validate-payment` and `reserve-inventory`) on the `order-steps` queue
-- **Automatic parent dependency** (`finalize-order` on `order-workflow`) using `job.getChildrenValues()`
-- **Retries & failure propagation** with exponential backoff and `failParentOnFailure: true`
-- **Bounded Redis storage** via `removeOnComplete` / `removeOnFail` (`count: 100`)
-- **Dockerized Redis** with AOF persistence, named volume, and healthcheck
-- **Two run modes**: one-shot demo script or separate workers + Express REST API
+- **Full Docker Compose stack**: `redis`, `api`, and `workers` orchestrated on an isolated bridge network
+- **Internal-only Redis**: not exposed publicly; AOF persistence (`appendfsync everysec`), named volume, `maxmemory-policy noeviction`, optional `REDIS_PASSWORD`
+- **Multi-stage non-root image**: `node:22-alpine`, production-only `node_modules`, runs as `node`
+- **Container hardening**: `init: true`, `read_only: true`, `/tmp` tmpfs, `cap_drop: [ALL]`, `no-new-privileges:true`, resource limits, JSON log rotation, `stop_grace_period: 15s`
+- **Real healthchecks**:
+  - `redis`: password-aware `redis-cli ping`
+  - `api`: HTTP `GET /health` checking live Redis connectivity (`200` / `503`)
+  - `workers`: heartbeat freshness check + live Redis ping (`dist/worker-healthcheck.js`)
+- **BullMQ workflow guarantees**: parallel child execution, parent `getChildrenValues()` aggregation, exponential backoff retries, `failParentOnFailure: true`, and bounded job retention (`removeOnComplete` / `removeOnFail`)
 
 ## Project Structure
 
 ```text
-├── docker-compose.yml   # Redis 7 (AOF persistence + healthcheck)
-├── .env.example         # Environment variable template
-├── tsconfig.json        # Strict TypeScript config
+├── Dockerfile                 # Multi-stage non-root Node 22 Alpine build
+├── docker-compose.yml         # Redis 7, Express API, and BullMQ workers
+├── .dockerignore              # Keeps Docker build context minimal
+├── .env.example               # Environment variable template
+├── tsconfig.json              # Strict TypeScript config
 └── src/
-    ├── connection.ts    # Shared Redis connection config
-    ├── types.ts         # Shared input/result TypeScript types
-    ├── queues.ts        # Queue definitions and FlowProducer helper
-    ├── workers.ts       # BullMQ workers for steps and parent workflow
-    ├── run-flow.ts      # One-shot end-to-end demo script
-    └── server.ts        # Express API (GET /health, POST /orders, GET /orders/:jobId)
+    ├── connection.ts          # Env validation, shared Redis config, pingRedis()
+    ├── types.ts               # Shared input/result TypeScript types
+    ├── queues.ts              # Queues and FlowProducer helper
+    ├── workers.ts             # BullMQ workers, concurrency, heartbeat, shutdown
+    ├── worker-healthcheck.ts  # Worker container healthcheck script
+    ├── server.ts              # Express API + Redis healthcheck + shutdown
+    └── run-flow.ts            # Local one-shot demo script
 ```
 
-## Prerequisites
-
-- **Node.js 20+**
-- **Docker** (or a local/hosted Redis instance)
-
-## Quick Start
-
-### 1. Install dependencies
+## Quick Start (Docker — No Host Node/Redis Needed)
 
 ```bash
-npm install
+docker compose up --build -d
 ```
 
-### 2. Start Redis
+Check container status and health:
 
 ```bash
-docker compose up -d
+docker compose ps
 ```
 
-### 3. Run the one-shot demo
-
-Starts the workers, enqueues a sample order, waits for completion, prints the result, and exits cleanly:
+View logs:
 
 ```bash
-npm run run:flow
+docker compose logs -f
+docker compose logs -f api
+docker compose logs -f workers
 ```
 
-## Run Workers + Express API Separately
-
-Start in two terminals:
+Stop containers (keeps Redis data volume):
 
 ```bash
-# Terminal 1: workers
-npm run dev:workers
-
-# Terminal 2: API server
-npm run dev:server
+docker compose down
 ```
+
+Stop containers and delete persisted Redis data:
+
+```bash
+docker compose down -v
+```
+
+## API Reference
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/health` | Verifies API and live Redis connectivity (`200` or `503`) |
+| `POST` | `/orders` | Validates payload and enqueues workflow (`202` or `400`) |
+| `GET` | `/orders/:jobId` | Returns job state, input data, return value, failed reason, and child values |
 
 ### Trigger a workflow
 
@@ -96,63 +102,43 @@ $res = Invoke-RestMethod -Method Post -Uri http://localhost:3000/orders `
   -ContentType "application/json" `
   -Body '{"customerEmail":"ada@example.com","item":"Keyboard","quantity":2,"amount":298}'
 $res
-```
-
-### Check status
-
-Using the `parentJobId` returned by `POST /orders`:
-
-```bash
-curl http://localhost:3000/orders/<parentJobId>
-```
-
-### Health check
-
-```bash
-curl http://localhost:3000/health
-```
-
-## API Reference
-
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/health` | Basic server health check |
-| `POST` | `/orders` | Validates payload and enqueues a workflow (`202 Accepted` or `400 Bad Request`) |
-| `GET` | `/orders/:jobId` | Returns job state, input data, return value, failed reason, and child results |
-
-## Production Build
-
-```bash
-npm run typecheck
-npm run build
-
-# Terminal 1
-npm run start:workers
-
-# Terminal 2
-npm run start:server
+Invoke-RestMethod -Uri "http://localhost:3000/orders/$($res.parentJobId)"
 ```
 
 ## Environment Variables
 
-Copy `.env.example` if you want to customize settings (pass via your shell or `node --env-file=.env`):
+Copy `.env.example` to `.env` to override defaults (never commit `.env`):
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `REDIS_HOST` | `127.0.0.1` | Redis server hostname |
-| `REDIS_PORT` | `6379` | Redis server port |
-| `REDIS_PASSWORD` | _(unset)_ | Optional Redis password |
-| `PORT` | `3000` | Express API port |
+| Variable | Default (Docker) | Default (Local) | Description |
+| :--- | :--- | :--- | :--- |
+| `REDIS_HOST` | `redis` | `127.0.0.1` | Redis hostname |
+| `REDIS_PORT` | `6379` | `6379` | Redis port (`1-65535`) |
+| `REDIS_PASSWORD` | _(empty)_ | _(empty)_ | Optional Redis auth password |
+| `REDIS_MAXMEMORY` | `256mb` | — | Redis memory limit (`noeviction` policy) |
+| `PORT` | `3000` | `3000` | Express API port (`1-65535`) |
+| `STEPS_WORKER_CONCURRENCY` | `5` | `5` | Parallelism for `order-steps` worker |
+| `WORKFLOW_WORKER_CONCURRENCY` | `1` | `1` | Parallelism for `order-workflow` worker |
 
-## Stopping Redis
+## Local Development (Without Docker for App)
+
+If you have Node.js 20+ and Redis running on `127.0.0.1:6379`:
 
 ```bash
-# Keep data volume
-docker compose down
-
-# Remove containers and persisted Redis data
-docker compose down -v
+npm install
+npm run run:flow      # One-shot demo
+npm run dev:workers   # Terminal 1
+npm run dev:server    # Terminal 2
 ```
+
+## Docker Branch Integration Order
+
+These branches are stacked sequentially and should be reviewed/merged in order:
+
+1. `feature/docker-redis`
+2. `feature/docker-api`
+3. `feature/docker-workers`
+4. `feature/docker-healthchecks`
+5. `feature/docker-production-hardening`
 
 ## License
 

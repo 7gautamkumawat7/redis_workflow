@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   redis:
     image: redis:7-alpine
@@ -17,6 +23,11 @@ services:
       - redis_data:/data
     networks:
       - app-network
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 1.0
+    logging: *default-logging
     healthcheck:
       test:
         - CMD-SHELL
@@ -33,10 +44,12 @@ services:
     restart: unless-stopped
 
   api:
+    image: redis-workflow:latest
     build:
       context: .
       dockerfile: Dockerfile
     command: ["node", "dist/server.js"]
+    init: true
     ports:
       - "${PORT:-3000}:${PORT:-3000}"
     environment:
@@ -48,6 +61,17 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    mem_limit: 256m
+    cpus: 0.5
+    logging: *default-logging
     healthcheck:
       test:
         - CMD
@@ -63,10 +87,12 @@ services:
     restart: unless-stopped
 
   workers:
+    image: redis-workflow:latest
     build:
       context: .
       dockerfile: Dockerfile
     command: ["node", "dist/workers.js"]
+    init: true
     environment:
       NODE_ENV: production
       REDIS_HOST: redis
@@ -78,6 +104,17 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    mem_limit: 256m
+    cpus: 1.0
+    logging: *default-logging
     healthcheck:
       test: ["CMD", "node", "dist/worker-healthcheck.js"]
       interval: 10s

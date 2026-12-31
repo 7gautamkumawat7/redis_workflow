@@ -1,10 +1,19 @@
-import express, { type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import { parsePositiveIntEnv, pingRedis } from "./connection.js";
 import { enqueueOrderWorkflow, flowProducer, orderWorkflowQueue } from "./queues.js";
 import type { OrderInput } from "./types.js";
 
 const app = express();
-app.use(express.json());
+app.disable("x-powered-by");
+app.use(express.json({ limit: "100kb" }));
+
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err instanceof SyntaxError && "body" in err) {
+    res.status(400).json({ error: "Invalid JSON payload" });
+    return;
+  }
+  next(err);
+});
 
 orderWorkflowQueue.on("error", (err) => {
   console.error("[queue:order-workflow] error:", err.message);
