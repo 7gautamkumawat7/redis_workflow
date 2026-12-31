@@ -52,6 +52,26 @@ services:
       - app-network
     restart: unless-stopped
 
+  workers:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["node", "dist/workers.js"]
+    environment:
+      NODE_ENV: production
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      STEPS_WORKER_CONCURRENCY: ${STEPS_WORKER_CONCURRENCY:-5}
+      WORKFLOW_WORKER_CONCURRENCY: ${WORKFLOW_WORKER_CONCURRENCY:-1}
+      WORKER_HEARTBEAT_FILE: /tmp/worker-heartbeat
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: unless-stopped
+
 volumes:
   redis_data:
 
