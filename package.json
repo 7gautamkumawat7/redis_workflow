@@ -1,0 +1,37 @@
+{
+  "name": "20-bullmqworkflow",
+  "version": "1.0.0",
+  "description": "Minimal Redis + BullMQ parent-child order workflow example with TypeScript and Express",
+  "main": "dist/server.js",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "dev:workers": "tsx watch src/workers.ts",
+    "dev:server": "tsx watch src/server.ts",
+    "run:flow": "tsx src/run-flow.ts",
+    "start:workers": "node dist/workers.js",
+    "start:server": "node dist/server.js"
+  },
+  "keywords": [
+    "redis",
+    "bullmq",
+    "workflow",
+    "queue",
+    "typescript",
+    "express"
+  ],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "bullmq": "^6.7.15",
+    "express": "^5.2.1",
+    "ioredis": "^6.2.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.3",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}
